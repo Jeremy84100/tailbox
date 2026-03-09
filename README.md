@@ -1,28 +1,27 @@
-# Tailbox CSS Compiler
+# TailBox CSS Compiler
 
-[![s&box Package](https://img.shields.io/badge/s&box-Package-blue.svg)](https://sbox.game/agelaste/tailbox)
-[![GitHub Project](https://img.shields.io/badge/GitHub-Project-lightgrey.svg)](https://github.com/Jeremy84100/tailbox)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-A high-performance, JIT Tailwind CSS compiler built natively for the s&box UI engine. No Node.js. No CLI. Instant C#.
+A Tailwind CSS JIT compiler for s&box.
 
 ## About
 
-Tailbox brings the power of [Tailwind CSS](https://tailwindcss.com) utility classes directly into s&box. It's a true **Just-In-Time (JIT)** compiler that reads your Razor templates and translates classes into optimal native s&box styles at runtime.
+TailBox brings the power of [Tailwind CSS](https://tailwindcss.com) utility classes directly into the s&box UI engine. No Node.js, no CLI, no external build steps. You type the classes in your `.razor` files, and TailBox compiles them instantly in C#.
 
-With the release of **v1.2.0**, Tailbox now features the [Tailbox Merge](https://sbox.game/agelaste/tailbox_merge) engine for professional-grade class conflict resolution.
+Unlike other static generation tools (such as Sailwind), TailBox is a true Just-In-Time (JIT) compiler. It reads your UI at runtime, parses complex arbitrary values (e.g. `w-[25px]`), understands chained variants (e.g. `dark:hover:bg-red-500/50`), and translates them into optimal s&box styles natively.
 
 ## Features
 
-- **v1.2.0 - Intelligent Merging**: Integration of the `TailboxMerge` standalone library for 1:1 parity with official `tailwind-merge` logic.
-- **Optimized JIT Engine**: Zero-allocation approach in hot paths to minimize GC pressure and ensure zero-stutter UI.
-- **Tailwind Syntax Support**: Supports variants (`hover:`, `dark:`), arbitrary values (`w-[25px]`), and opacity modifiers (`bg-red-500/50`).
-- **Hot-Reload Compatible**: Instant CSS generation for a seamless developer experience during UI iteration.
-- **Native Theming**: Persistent Light/Dark mode support saved automatically to player cookies.
+- **v1.2.0 - Intelligent Merging**: Integration of the `TailboxMerge` standalone library for professional-grade class conflict resolution.
+- **Optimized JIT Engine**: Designed to minimize string allocations in hot paths, reducing GC pressure and maintaining UI performance.
+- **Tailwind Syntax Support**: Supports variants (`hover:`, `active:`), arbitrary values (`w-[25px]`, `bg-[#ff0000]`), and opacity modifiers (`bg-red-500/50`).
+- **Hot-Reload Compatible**: Works perfectly with s&box UI hot-reloading. CSS is generated incrementally in milliseconds.
+- **Smart Transitions & Animations**: Automatically converts Tailwind durations and easings into s&box-compatible UI animations.
+- **Native Theming**: Supports Light/Dark modes natively mapped to s&box UI, saving preferences automatically to Cookies.
 
 ## Installation
 
-Add **Tailbox** to your project dependencies via the s&box Library Manager (search for `tailbox`).
+Add **TailBox CSS Compiler** to your project dependencies via the s&box Library Manager (search for `tailbox`).
 
 ## Usage
 
@@ -188,6 +187,11 @@ TailBox goes beyond simple classes by supporting variant chaining. All of these 
 
 - Utility classes and naming conventions are inspired by [Tailwind CSS](https://tailwindcss.com).
 - Open Source and custom-built from scratch for the s&box engine.
+
+## License
+
+TailBox CSS Compiler is licensed under the [MIT](LICENSE) license.  
+Feel free to [contribute on GitHub](https://github.com/Jeremy84100/tailbox) to help improve this library!
 
 ---
 *Last reviewed: March 2026*
