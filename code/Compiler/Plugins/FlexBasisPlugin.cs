@@ -1,0 +1,29 @@
+using System.Collections.Generic;
+
+namespace Tailbox.Compiler.Plugins
+{
+    public sealed class FlexBasisPlugin : UtilityPlugin
+    {
+        public override string Name => "flexBasis";
+
+        private static readonly Dictionary<string, string[]> _config = new()
+        {
+            { "basis", new[] { "flex-basis" } }
+        };
+        protected override Dictionary<string, string[]> Config => _config;
+
+        protected override Dictionary<string, string> Theme => DefaultTheme.FlexBasis;
+
+        public override string Parse(string className)
+        {
+            if (string.IsNullOrEmpty(className) || className.Length < 7) return null;
+
+            char first = className[0];
+
+            if (first != 'b' && first != '!') return null;
+
+            return base.Parse(className);
+        }
+    }
+}
+
