@@ -1,7 +1,7 @@
 # TailBox CSS Compiler
 
 [![s&box Package](https://img.shields.io/badge/s&box-Package-blue.svg)](https://sbox.game/agelaste/tailbox)
-[![GitHub Project](https://img.shields.io/badge/GitHub-Project-lightgrey.svg)](https://github.com/Jeremy84100/tailbox)
+[![GitHub Project](https://img.shields.io/badge/GitHub-Project-lightgrey?logo=github)](https://github.com/Jeremy84100/tailbox)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 A Tailwind CSS JIT compiler for s&box.
