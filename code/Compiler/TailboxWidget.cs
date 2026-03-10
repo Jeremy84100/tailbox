@@ -61,8 +61,8 @@ namespace Tailbox.Compiler
             // Synchronize class names between Tailbox logic and s&box native styles.
             TailboxPanel.RewriteClasses(this, removeOrphans: !firstTime);
 
-            // Flush any dynamic JIT classes to the native stylesheet immediately.
-            TailboxRuntime.CommitJIT();
+            // Request a dynamic JIT commit (respects debounce timer in TailboxRuntime).
+            TailboxRuntime.RequestCommit();
 
             _lastTranslationVersion = TailboxRuntime.TranslationVersion;
         }

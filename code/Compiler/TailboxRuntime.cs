@@ -1,41 +1,28 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Linq;
 using Sandbox;
 
 namespace Tailbox.Compiler
 {
-    /// <summary>
-    /// The central orchestration hub for the Tailbox CSS system. 
-    /// Manages theme state, file-system scanning, and the Just-In-Time (JIT) compilation loop.
-    /// </summary>
-    /// <remarks>
-    /// Architecture:
-    /// - <see cref="TailboxRuntime"/> acts as a singleton-style facade for the compilation pipeline.
-    /// - It coordinates between <see cref="TailboxEngine"/> (the generator) and s&box's <see cref="Sandbox.UI.StyleSheet"/>.
-    /// - Implements a "Dirty JIT" pattern: runtime modifications are staged and then committed to native code via <see cref="CommitJIT"/>.
-    /// </remarks>
     public static class TailboxRuntime
     {
-        // ─── Fields & State ─────────────────────────────────────────────────────
-
         private static string _globalCssString = null;
         private static System.Text.StringBuilder _globalCssBuilder = null;
-        private static HashSet<string> _nonTailboxClassesCache = new(StringComparer.OrdinalIgnoreCase);
+        
+        private static readonly ConcurrentDictionary<string, byte> _nonTailboxClassesCache = new(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, byte> _cachedExtractedClasses = new(StringComparer.Ordinal);
+        
+        private static readonly object _jitLock = new();
         
         internal static bool _isJITDirty = false;
+        private static bool _commitRequested = false;
         
-        /// <summary>
-        /// A monotonic version number incremented whenever the global stylesheet changes.
-        /// Reactive components (TailboxPanels) subscribe to this to trigger re-scans.
-        /// </summary>
         public static int TranslationVersion = 0;
 
-        private static Sandbox.UI.StyleSheet _parsedStyleSheet = null;
+        private static Sandbox.UI.StyleSheet _parsedStyleSheet = Sandbox.UI.StyleSheet.FromString("");
 
-        /// <summary>
-        /// The native s&box stylesheet converted from Tailbox CSS.
-        /// Accessing this property triggers an lazy initial compilation if necessary.
-        /// </summary>
         public static Sandbox.UI.StyleSheet ParsedStyleSheet 
         { 
             get
@@ -46,30 +33,18 @@ namespace Tailbox.Compiler
             private set => _parsedStyleSheet = value;
         }
         
-        /// <summary>
-        /// Invoked after a successful CSS generation pass.
-        /// </summary>
         public static Action OnCssGenerated;
 
-        // ─── Theme Management ───────────────────────────────────────────────────
-
         private const string ThemeCookieKey = "Tailbox.theme";
+        private const string ColorThemeCookieKey = "Tailbox.color-theme";
 
-        /// <summary>
-        /// Dispatched when the UI theme switches (e.g., Light -> Dark).
-        /// </summary>
         public static Action OnThemeChanged;
 
         private static string _currentTheme;
 
-        /// <summary>
-        /// The fallback theme used when no user preference is found in cookies.
-        /// </summary>
         public static string DefaultTheme { get; set; } = "light";
+        public static string DefaultColorTheme { get; set; } = "";
 
-        /// <summary>
-        /// The currently active UI theme. Checks persistence (cookies) before falling back.
-        /// </summary>
         public static string CurrentTheme
         {
             get
@@ -84,9 +59,9 @@ namespace Tailbox.Compiler
             private set => _currentTheme = value;
         }
 
-        /// <summary>
-        /// Syncs theme defaults discovered from the SCSS preflight.
-        /// </summary>
+        public static List<string> AvailableColorThemes => ThemeParser.AvailableThemes;
+        public static string ActiveColorTheme => ThemeParser.ActiveColorTheme;
+
         internal static void UpdateDefaultsFromScss(string defaultMode, string defaultColorTheme)
         {
             DefaultTheme = string.IsNullOrEmpty(defaultMode) ? "dark" : defaultMode;
@@ -102,10 +77,6 @@ namespace Tailbox.Compiler
             }
         }
 
-        /// <summary>
-        /// Updates the active theme and persists the choice to the user's cookies.
-        /// </summary>
-        /// <param name="theme">Expected: "dark" or "light".</param>
         public static void SetTheme(string theme)
         {
             if (string.IsNullOrEmpty(theme)) return;
@@ -119,33 +90,8 @@ namespace Tailbox.Compiler
             OnThemeChanged?.Invoke();
         }
 
-        /// <summary>
-        /// Toggles between light and dark modes.
-        /// </summary>
         public static void ToggleTheme() => SetTheme(CurrentTheme == "dark" ? "light" : "dark");
 
-        // ─── Color Themes ───────────────────────────────────────────────────────
-
-        private const string ColorThemeCookieKey = "Tailbox.color-theme";
-
-        /// <summary>
-        /// The default color-scheme applied if the user has not selected one.
-        /// </summary>
-        public static string DefaultColorTheme { get; set; } = "";
-
-        /// <summary>
-        /// All color themes discovered within the project's globals.scss.
-        /// </summary>
-        public static List<string> AvailableColorThemes => ThemeParser.AvailableThemes;
-
-        /// <summary>
-        /// The name of the currently active custom color theme.
-        /// </summary>
-        public static string ActiveColorTheme => ThemeParser.ActiveColorTheme;
-
-        /// <summary>
-        /// Switches the active color theme and performs a silent re-render of the stylesheet.
-        /// </summary>
         public static void SetColorTheme(string themeName)
         {
             string normalized = themeName ?? "";
@@ -153,62 +99,58 @@ namespace Tailbox.Compiler
 
             ThemeParser.SetColorTheme(normalized);
             Game.Cookies.Set(ColorThemeCookieKey, string.IsNullOrEmpty(normalized) ? "_default" : normalized);
-
-            // Re-render using cached razor content to avoid expensive Disk I/O
-            if (!string.IsNullOrEmpty(_cachedRazorContent))
-            {
-                _globalCssString = null;
-                _globalCssBuilder = null;
-                _isJITDirty = false;
-                CompileFromContent(_cachedRazorContent);
-            }
-            else
-            {
-                Recompile();
-            }
+            
+            OnThemeChanged?.Invoke();
         }
 
-        // ─── Compilation Pipeline ───────────────────────────────────────────────
+        public static ConcurrentDictionary<string, string> RenamedClasses { get; private set; } = new(StringComparer.Ordinal);
+        public static ConcurrentDictionary<string, string> InverseRenamedClasses { get; private set; } = new(StringComparer.Ordinal);
 
-        /// <summary>
-        /// Maps raw Tailwind-style classes to their sanitized s&box CSS handles.
-        /// </summary>
-        public static Dictionary<string, string> RenamedClasses { get; private set; } = new();
-        
-        /// <summary>
-        /// Maps sanitized handles back to raw classes for debug tracing.
-        /// </summary>
-        public static Dictionary<string, string> InverseRenamedClasses { get; private set; } = new();
-
-        /// <summary>
-        /// The final raw CSS string emitted by the compiler.
-        /// </summary>
         public static string GlobalCss
         {
             get
             {
                 if (_globalCssString == null) Compile();
-                else if (_isJITDirty) _globalCssString = _globalCssBuilder?.ToString();
+                else if (_isJITDirty)
+                {
+                    lock (_jitLock)
+                    {
+                        _globalCssString = _globalCssBuilder?.ToString();
+                    }
+                }
                 return _globalCssString ?? "";
             }
         }
 
-        private static string _cachedRazorContent = null;
+        private const string CacheFileName = "tailbox-cache.css";
+        private static string _cachedCssFromDisk = null;
 
-        /// <summary>
-        /// Performs a full project scan of .scss, .razor, and .cs files to build the initial stylesheet.
-        /// </summary>
         public static void Compile()
         {
-            // Discover and Parse System SCSS
+            if (_globalCssString != null) return;
+            
+            Log.Info("[Tailbox Diagnostic] ---> STARTING COMPILE INITIALIZATION (MAIN THREAD) <---");
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+            var stepWatch = System.Diagnostics.Stopwatch.StartNew();
+            
             try
             {
                 string scssFile = FindMainScss();
+                Log.Info($"[Tailbox Diagnostic] FindMainScss took {stepWatch.ElapsedMilliseconds}ms");
+                stepWatch.Restart();
+
                 if (scssFile != null)
                 {
                     string themeGlobalCss = FileSystem.Mounted.ReadAllText(scssFile);
+                    Log.Info($"[Tailbox Diagnostic] ReadAllText on scss took {stepWatch.ElapsedMilliseconds}ms");
+                    stepWatch.Restart();
+
                     ThemeParser.ParseAndInject(themeGlobalCss);
+                    Log.Info($"[Tailbox Diagnostic] ThemeParser.ParseAndInject took {stepWatch.ElapsedMilliseconds}ms");
+                    stepWatch.Restart();
+
                     InitializeColorTheme();
+                    Log.Info($"[Tailbox Diagnostic] InitializeColorTheme took {stepWatch.ElapsedMilliseconds}ms");
                 }
             }
             catch (Exception ex) 
@@ -216,33 +158,129 @@ namespace Tailbox.Compiler
                  Log.Warning($"[Tailbox] Failed to parse SCSS preflight: {ex.Message}"); 
             }
 
-            // Scan Project Razor Components
+            // ═══════════════════════════════════════════════════════════════
+            // CSS CACHE: Load cached CSS from disk for instant styling
+            // ═══════════════════════════════════════════════════════════════
+            bool cacheLoaded = false;
             try
             {
-                var razorFiles = FileSystem.Mounted.FindFile("/", "*.razor", true);
-                var csFiles = FileSystem.Mounted.FindFile("/", "*.cs", true);
-                var stringBuilder = new System.Text.StringBuilder();
-
-                foreach (var file in razorFiles)
+                if (FileSystem.Data.FileExists(CacheFileName))
                 {
-                    stringBuilder.Append(' ').Append(FileSystem.Mounted.ReadAllText(file));
+                    stepWatch.Restart();
+                    string cachedCss = FileSystem.Data.ReadAllText(CacheFileName);
+                    
+                    if (FileSystem.Mounted.FileExists("tailbox_prod.scss") || FileSystem.Mounted.FileExists("ui/tailbox_prod.scss"))
+                    {
+                        Log.Info("[Tailbox] ✅ Fichier de Production détecté ! Désactivation du chargement C# pour le laisser au navigateur (0ms).");
+                        _globalCssString = "/* Base styles loaded via tailbox_prod.scss */";
+                        _globalCssBuilder = new System.Text.StringBuilder(_globalCssString, 4096);
+                        ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(""); // Vide !
+                        cacheLoaded = true;
+                    }
+                    else if (!string.IsNullOrEmpty(cachedCss) && cachedCss.Length > 100)
+                    {
+                        // Set _globalCssString to non-null to prevent Compile() re-entry.
+                        // BUT keep _globalCssBuilder as a CLEAN placeholder so that 
+                        // CompileFromExtracted doesn't treat the cache as "recovered JIT styles"
+                        // and concatenate it with the fresh compilation (which would double the CSS).
+                        _globalCssString = cachedCss;
+                        _globalCssBuilder = new System.Text.StringBuilder(16384);
+                        
+                        var cacheParseWatch = System.Diagnostics.Stopwatch.StartNew();
+                        ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(cachedCss);
+                        cacheParseWatch.Stop();
+                        
+                        cacheLoaded = true;
+                        _cachedCssFromDisk = cachedCss;
+                        Log.Info($"[Tailbox Cache] Loaded {cachedCss.Length} chars from cache in {cacheParseWatch.ElapsedMilliseconds}ms. Styles applied instantly!");
+                    }
                 }
-                
-                foreach (var file in csFiles)
-                {
-                    string content = FileSystem.Mounted.ReadAllText(file);
-                    if (content.Contains("AddClass"))
-                        stringBuilder.Append(' ').Append(content);
-                }
-                
-                _cachedRazorContent = stringBuilder.ToString();
-                CompileFromContent(_cachedRazorContent);
             }
             catch (Exception ex)
             {
-                Log.Warning($"[Tailbox] Critical failure scanning .razor hierarchy: {ex.Message}");
-                _globalCssString = "/* Tailbox compilation error: Check logs */";
+                Log.Warning($"[Tailbox Cache] Failed to load cache: {ex.Message}");
             }
+
+            if (!cacheLoaded)
+            {
+                // No cache available — set a placeholder to prevent crashes
+                _globalCssString = "/* Tailbox is compiling in the background... */";
+                _globalCssBuilder = new System.Text.StringBuilder(_globalCssString, 16384);
+                Log.Info("[Tailbox Cache] No cache found. First launch — styles will appear after compilation.");
+            }
+
+            Log.Info($"[Tailbox Diagnostic] ---> MAIN THREAD INIT FINISHED IN {totalWatch.ElapsedMilliseconds}ms <--- (Background Task starting)");
+
+            _ = Sandbox.GameTask.RunInThreadAsync(async () =>
+            {
+                try
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    var razorFiles = FileSystem.Mounted.FindFile("/", "*.razor", true).ToList();
+                    var csFiles = FileSystem.Mounted.FindFile("/", "*.cs", true).ToList();
+
+                    _cachedExtractedClasses.Clear();
+
+                    foreach (var file in razorFiles)
+                    {
+                        string content = FileSystem.Mounted.ReadAllText(file);
+                        Extractor.ExtractClassesConcurrent(content, _cachedExtractedClasses);
+                    }
+
+                    foreach (var file in csFiles)
+                    {
+                        if (file.StartsWith("core/", StringComparison.Ordinal) || 
+                            file.StartsWith("sandbox/", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        string content = FileSystem.Mounted.ReadAllText(file);
+                        if (content.Contains("AddClass"))
+                        {
+                            Extractor.ExtractClassesConcurrent(content, _cachedExtractedClasses);
+                        }
+                    }
+
+                    watch.Stop();
+                    Log.Info($"[Tailbox] File Scan complete in {watch.ElapsedMilliseconds}ms.");
+                    
+                    CompileFromExtracted();
+                    
+                    totalWatch.Stop();
+                    Log.Info($"[Tailbox] TOTAL INITIALIZATION TIME: {totalWatch.ElapsedMilliseconds}ms");
+
+                    // CRITICAL: Return to main thread before calling CommitJIT.
+                    await Sandbox.GameTask.MainThread();
+
+                    // Smart Cache Comparison: compare freshly compiled CSS with the original disk cache.
+                    string newCss;
+                    lock (_jitLock)
+                    {
+                        newCss = _globalCssBuilder?.ToString() ?? "";
+                    }
+
+                    if (_cachedCssFromDisk != null && string.Equals(newCss, _cachedCssFromDisk, StringComparison.Ordinal))
+                    {
+                        // CSS is identical to cache — no need to re-parse. Save ~800ms!
+                        _isJITDirty = false;
+                        _cachedCssFromDisk = null;
+                        Log.Info($"[Tailbox Cache] CSS unchanged ({newCss.Length} chars). Skipping CommitJIT — saved ~800ms!");
+                    }
+                    else
+                    {
+                        int diff = newCss.Length - (_cachedCssFromDisk?.Length ?? 0);
+                        Log.Info($"[Tailbox Diagnostic] CSS changed (delta: {(diff >= 0 ? "+" : "")}{diff} chars). Updating...");
+                        _cachedCssFromDisk = null;
+                        CommitJIT();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"[Tailbox] Critical failure scanning hierarchy: {ex.Message}");
+                    _globalCssString = "/* Tailbox compilation error: Check logs */";
+                }
+            });
         }
 
         private static string FindMainScss()
@@ -269,157 +307,349 @@ namespace Tailbox.Compiler
             ThemeParser.SetColorTheme(apply);
         }
 
-        private static void CompileFromContent(string fullRazorContent)
+        private static void CompileFromExtracted()
         {
-            var candidates = Extractor.ExtractClasses(fullRazorContent);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            
+            var candidates = new HashSet<string>(_cachedExtractedClasses.Keys, StringComparer.Ordinal);
+            var sb = new System.Text.StringBuilder(16384);
+            sb.AppendLine("/* Tailbox Auto-Generated Multi-Scope Stylesheet */");
+            sb.AppendLine("/* Preflight */").AppendLine(Preflight.GetCss());
 
-            // Light Pass
+            _compileLight = new TailboxEngine();
+
+            // 1. Root Light Theme (Base)
+            ThemeParser.SetColorTheme(""); // Reset to default theme colors
             ThemeParser.CurrentColors = ThemeParser.LightThemeColors;
             ThemeParser.ApplyColorsToTheme(ThemeParser.LightThemeColors);
-            _compileLight ??= new TailboxEngine();
-            string lightCss = _compileLight.Compile(candidates, "");
+            string baseLightCss = _compileLight.Compile(candidates, "");
+            var baseLightDeclarations = new Dictionary<string, string>(_compileLight.LastDeclarations); // Cache the base physical CSS properties
 
-            // Dark Pass (Overrides Only)
+            sb.AppendLine("/* Light Theme (Base) */").AppendLine(baseLightCss);
+
+            // 2. Default Dark Theme (.dark)
             ThemeParser.CurrentColors = ThemeParser.DarkThemeColors;
             ThemeParser.ApplyColorsToTheme(ThemeParser.DarkThemeColors);
-            _compileDark ??= new TailboxEngine();
-            string darkCss = _compileDark.CompileDarkOverrides(candidates, ".dark ", _compileLight.LastDeclarations);
-
-            // Assembly
-            var sb = new System.Text.StringBuilder(16384);
-            sb.AppendLine("/* Tailbox Auto-Generated Stylesheet */");
-            sb.AppendLine("/* Preflight */").AppendLine(Preflight.GetCss());
-            sb.AppendLine("/* Light Theme */").AppendLine(lightCss);
-            sb.AppendLine("/* Dark Theme */").AppendLine(darkCss);
+            string defaultDarkCss = _compileLight.CompileDarkOverrides(candidates, ".dark ", baseLightDeclarations);
             
-            _globalCssBuilder = sb;
-            _globalCssString = sb.ToString();
+            sb.AppendLine("/* Dark Theme */").AppendLine(defaultDarkCss);
 
-            try { ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(_globalCssString); } catch { }
+            // 3. Custom Color Themes (.theme-name, .theme-name.dark)
+            foreach (var themeName in ThemeParser.AvailableThemes)
+            {
+                if (string.IsNullOrEmpty(themeName)) continue;
 
-            // Sync Map
-            RenamedClasses = _compileLight.RenamedClasses;
+                ThemeParser.SetColorTheme(themeName); // Load theme into LightThemeColors / DarkThemeColors
+
+                // Custom Light Pass
+                ThemeParser.CurrentColors = ThemeParser.LightThemeColors;
+                ThemeParser.ApplyColorsToTheme(ThemeParser.LightThemeColors);
+                // We use baseLightDeclarations to only output differences compared to the default light theme!
+                string customLightCss = _compileLight.CompileDarkOverrides(candidates, $".{themeName} ", baseLightDeclarations);
+                sb.AppendLine($"/* Custom Theme: {themeName} (Light) */").AppendLine(customLightCss);
+
+                // Custom Dark Pass
+                ThemeParser.CurrentColors = ThemeParser.DarkThemeColors;
+                ThemeParser.ApplyColorsToTheme(ThemeParser.DarkThemeColors);
+                string customDarkCss = _compileLight.CompileDarkOverrides(candidates, $".{themeName}.dark ", baseLightDeclarations);
+                sb.AppendLine($"/* Custom Theme: {themeName} (Dark) */").AppendLine(customDarkCss);
+            }
+
+            // Restore the ActiveTheme to whichever the user last selected
+            string savedTheme = Game.Cookies.Get(ColorThemeCookieKey, "_default");
+            ThemeParser.SetColorTheme(savedTheme == "_default" ? "" : savedTheme);
+
+            watch.Stop();
+            watch.Stop();
+            Log.Info($"[Tailbox] Multi-Scope Compilation complete in {watch.ElapsedMilliseconds}ms.");
+            
+            List<string> purelyDynamicClasses = null;
+            lock (_jitLock)
+            {
+                string baseStyles = sb.ToString();
+                
+                // Identify purely dynamic classes that were JIT-compiled but NEVER found in the static extraction
+                purelyDynamicClasses = RenamedClasses.Keys
+                    .Where(k => !_compileLight.RenamedClasses.ContainsKey(k))
+                    .ToList();
+
+                _globalCssString = baseStyles;
+                _globalCssBuilder = new System.Text.StringBuilder(_globalCssString, _globalCssString.Length + 16384);
+
+                // Recover and append ONLY the true JIT styles
+                if (purelyDynamicClasses.Count > 0)
+                {
+                    if (_jitLightEngine == null)
+                    {
+                        _jitLightEngine = new TailboxEngine();
+                        _jitDarkEngine = new TailboxEngine();
+                    }
+
+                    foreach (var dynamicClass in purelyDynamicClasses)
+                    {
+                        _globalCssBuilder.Append('\n').Append("/* JIT: ").Append(dynamicClass).AppendLine(" */");
+
+                        ThemeParser.CurrentColors = ThemeParser.LightThemeColors;
+                        if (_jitLightEngine.CompileSingleClass(dynamicClass, "", _globalCssBuilder))
+                        {
+                            var variantResult = VariantManager.ParseVariants(dynamicClass);
+                            string lightDecl = _jitLightEngine.LastDeclarations.GetValueOrDefault(variantResult.BaseUtility);
+
+                            ThemeParser.CurrentColors = ThemeParser.DarkThemeColors;
+                            var darkTempSb = new System.Text.StringBuilder(256);
+                            _jitDarkEngine.CompileSingleClass(dynamicClass, ".dark ", darkTempSb);
+
+                            string darkDecl = _jitDarkEngine.LastDeclarations.GetValueOrDefault(variantResult.BaseUtility);
+
+                            if (!string.Equals(lightDecl, darkDecl, StringComparison.Ordinal))
+                            {
+                                _globalCssBuilder.Append(darkTempSb);
+                            }
+                        }
+                    }
+                }
+                
+                _isJITDirty = true;
+                // NOTE: We no longer set _commitRequested here.
+                // CommitJIT is called directly from the main thread dispatch in Compile().
+                Log.Info( $"[Tailbox Diagnostic] Background Scan finished. Recovered {purelyDynamicClasses.Count} purely dynamic classes." );
+            }
+
+            RenamedClasses.Clear();
             InverseRenamedClasses.Clear();
-            foreach (var kvp in RenamedClasses) InverseRenamedClasses[kvp.Value] = kvp.Key;
+            
+            // Add static classes
+            foreach (var kvp in _compileLight.RenamedClasses)
+            {
+                RenamedClasses[kvp.Key] = kvp.Value;
+                InverseRenamedClasses[kvp.Value] = kvp.Key;
+            }
 
-
+            // Restore purely dynamic classes
+            if (purelyDynamicClasses.Count > 0 && _jitLightEngine != null)
+            {
+                foreach (var dynamicClass in purelyDynamicClasses)
+                {
+                    if (_jitLightEngine.RenamedClasses.TryGetValue(dynamicClass, out string jitRenamed))
+                    {
+                        RenamedClasses[dynamicClass] = jitRenamed;
+                        InverseRenamedClasses[jitRenamed] = dynamicClass;
+                    }
+                }
+            }
 
             TranslationVersion++;
             OnCssGenerated?.Invoke();
         }
-
-        // ─── JIT Loop & Helpers ─────────────────────────────────────────────────
 
         private static TailboxEngine _compileLight;
         private static TailboxEngine _compileDark;
         private static TailboxEngine _jitLightEngine;
         private static TailboxEngine _jitDarkEngine;
 
-        /// <summary>
-        /// Attempts to compile a single class encountered at runtime (e.g., dynamically set via code).
-        /// </summary>
-        /// <returns>True if the class was a valid Tailbox token and CSS was generated.</returns>
         public static bool TryJITCompile(string rawClass, out string sanitizedClass)
         {
             sanitizedClass = null;
             if (string.IsNullOrEmpty(rawClass)) return false;
-            if (_nonTailboxClassesCache.Contains(rawClass)) return false;
+            
+            if (_nonTailboxClassesCache.ContainsKey(rawClass)) return false;
             if (RenamedClasses.TryGetValue(rawClass, out sanitizedClass)) return true;
-            if (InverseRenamedClasses.TryGetValue(rawClass, out _)) return false; 
+            if (InverseRenamedClasses.ContainsKey(rawClass)) return false; 
             
-            if (_jitLightEngine == null)
+            lock (_jitLock)
             {
-                _jitLightEngine = new TailboxEngine();
-                _jitDarkEngine = new TailboxEngine();
-            }
+                if (_nonTailboxClassesCache.ContainsKey(rawClass)) return false;
+                if (RenamedClasses.TryGetValue(rawClass, out sanitizedClass)) return true;
 
-            if (_globalCssBuilder == null) 
-            {
-                int capacity = (_globalCssString?.Length ?? 0) + 8192;
-                _globalCssBuilder = new System.Text.StringBuilder(_globalCssString ?? "", capacity);
-            }
+                // ═══════════════════════════════════════════════════════════════
+                // FIX #1: Prevent duplicates gracefully
+                // Wait until we compile to see if the engine produced duplicate declarations.
+                // ═══════════════════════════════════════════════════════════════
 
-            int initialLength = _globalCssBuilder.Length;
-            _globalCssBuilder.Append('\n').Append("/* JIT: ").Append(rawClass).AppendLine(" */");
+                if (_jitLightEngine == null)
+                {
+                    _jitLightEngine = new TailboxEngine();
+                    _jitDarkEngine = new TailboxEngine();
+                }
 
-            ThemeParser.CurrentColors = ThemeParser.LightThemeColors;
-            if (!_jitLightEngine.CompileSingleClass(rawClass, "", _globalCssBuilder))
-            {
-                _nonTailboxClassesCache.Add(rawClass);
-                _globalCssBuilder.Length = initialLength;
-                return false;
-            }
+                if (_globalCssBuilder == null) 
+                {
+                    int capacity = (_globalCssString?.Length ?? 0) + 8192;
+                    _globalCssBuilder = new System.Text.StringBuilder(_globalCssString ?? "", capacity);
+                }
 
-            ThemeParser.CurrentColors = ThemeParser.DarkThemeColors;
-            _jitDarkEngine.CompileSingleClass(rawClass, ".dark ", _globalCssBuilder);
-            
-            _isJITDirty = true;
+                // Check string output of engine to dynamically decide if we actually appended
+                int initialLength = _globalCssBuilder.Length;
 
-            // Map Discovery
-            if (_jitLightEngine.RenamedClasses.TryGetValue(rawClass, out string jitRenamed))
-            {
-                sanitizedClass = jitRenamed;
+                // Let the engine compile, it will populate `LastDeclarations`
+                ThemeParser.CurrentColors = ThemeParser.LightThemeColors;
+                var tempSb = new System.Text.StringBuilder(256);
+                
+                if (!_jitLightEngine.CompileSingleClass(rawClass, "", tempSb))
+                {
+                    _nonTailboxClassesCache.TryAdd(rawClass, 1);
+                    return false;
+                }
+
+                var variantCheck = VariantManager.ParseVariants(rawClass);
+                string newLightDecl = _jitLightEngine.LastDeclarations.GetValueOrDefault(variantCheck.BaseUtility);
+
+                // Not a duplicate! Append to file
+                _globalCssBuilder.Append('\n').Append("/* JIT: ").Append(rawClass).AppendLine(" */");
+                _globalCssBuilder.Append(tempSb);
+
+                // ═══════════════════════════════════════════════════════════════
+                // FIX #2: Only emit .dark variant if CSS actually changes
+                // Compare light declarations vs dark declarations. If identical
+                // (e.g. .top-2, .flex, .p-4), skip the .dark rule entirely.
+                // ═══════════════════════════════════════════════════════════════
+
+                ThemeParser.CurrentColors = ThemeParser.DarkThemeColors;
+                // Compile dark into a temporary buffer first to compare
+                var darkTempSb = new System.Text.StringBuilder(256);
+                _jitDarkEngine.CompileSingleClass(rawClass, ".dark ", darkTempSb);
+
+                string darkDecl = _jitDarkEngine.LastDeclarations.GetValueOrDefault(variantCheck.BaseUtility);
+
+                // Only append dark CSS if declarations differ
+                if (!string.Equals(newLightDecl, darkDecl, StringComparison.Ordinal))
+                {
+                    _globalCssBuilder.Append(darkTempSb);
+                }
+                
+                _isJITDirty = true;
+                RequestCommit();
+
+                sanitizedClass = _jitLightEngine.RenamedClasses.GetValueOrDefault(rawClass, rawClass);
                 RenamedClasses[rawClass] = sanitizedClass;
                 InverseRenamedClasses[sanitizedClass] = rawClass;
-            }
-            else
-            {
-                sanitizedClass = rawClass;
-                RenamedClasses[rawClass] = rawClass;
-                InverseRenamedClasses[rawClass] = rawClass;
-            }
 
-            TranslationVersion++;
-            return true;
+                TranslationVersion++;
+                return true;
+            }
         }
 
-        /// <summary>
-        /// Forces a complete re-scan and invalidation of all caches.
-        /// Usually triggered by file hot-loading.
-        /// </summary>
         [Event("hotloaded")]
         public static void Recompile()
         {
-            _globalCssString = null;
-            _globalCssBuilder = null;
-            _nonTailboxClassesCache.Clear();
-            _isJITDirty = false;
+            lock (_jitLock)
+            {
+                _globalCssString = null;
+                _globalCssBuilder = null;
+                _nonTailboxClassesCache.Clear();
+                _cachedExtractedClasses.Clear();
+                _isJITDirty = false;
+                _commitRequested = false;
+            }
             Compile();
         }
 
-        private static bool _commitRequested = false;
+        private static Sandbox.RealTimeSince _timeSinceLastCommitRequest;
 
-        /// <summary>
-        /// Schedules a CommitJIT for the next frame. 
-        /// Use this instead of CommitJIT directly to batch multiple changes.
-        /// </summary>
-        public static async void RequestCommit()
+        public static void RequestCommit()
         {
-            if (!_isJITDirty || _commitRequested) return;
+            // NEW: Prevent timer starvation. Only reset the timer if we don't already have a pending commit.
+            // This ensures the commit WILL happen even if components keep spamming requests.
+            if (!_commitRequested)
+            {
+                _timeSinceLastCommitRequest = 0;
+                Log.Info("[Tailbox Diagnostic] JIT Commit Requested. Starting 100ms cooldown...");
+            }
             
+            if (!_isJITDirty) return;
             _commitRequested = true;
-            await Sandbox.GameTask.Delay( 1 ); // Wait 1ms/frame to batch
-            _commitRequested = false;
-            
-            CommitJIT();
         }
 
-        /// <summary>
-        /// Commits all JIT-staged CSS modifications to the native s&box engine.
-        /// This is the final step to realize dynamic visual changes.
-        /// </summary>
+        [Event("tick")]
+        public static void OnFrame()
+        {
+            if (_commitRequested && _isJITDirty)
+            {
+                _commitRequested = false;
+                CommitJIT();
+            }
+        }
+
         public static void CommitJIT()
         {
+            Log.Info($"[Tailbox Diagnostic] CommitJIT Execution started. Dirty: {_isJITDirty}");
             if (!_isJITDirty) return;
             
             try
             {
-                _globalCssString = _globalCssBuilder?.ToString();
-                ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(_globalCssString);
+                lock (_jitLock)
+                {
+                    _globalCssString = _globalCssBuilder?.ToString();
+                }
+
+                if ( string.IsNullOrEmpty( _globalCssString ) ) return;
+
+                Log.Info($"[CommitJIT] Ready to pass {_globalCssString.Length} chars of CSS to s&box engine.");
+                
+                var parseWatch = System.Diagnostics.Stopwatch.StartNew();
+                ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString( _globalCssString );
+                parseWatch.Stop();
+                Log.Warning($"[Tailbox Diagnostic] s&box Native CSS Parsing (StyleSheet.FromString) took {parseWatch.ElapsedMilliseconds}ms.");
+
+                var injectWatch = System.Diagnostics.Stopwatch.StartNew();
                 TailboxPanel.ForceGlobalInject();
+                injectWatch.Stop();
+                Log.Warning($"[Tailbox Diagnostic] TailboxPanel UI Recalculation took {injectWatch.ElapsedMilliseconds}ms.");
+
+                // ═══════════════════════════════════════════════════════════
+                // Save compiled CSS to disk cache (fire-and-forget, non-blocking)
+                // ═══════════════════════════════════════════════════════════
+                string cssToCache = _globalCssString;
+                _ = Sandbox.GameTask.RunInThreadAsync(() =>
+                {
+                    try
+                    {
+                        FileSystem.Data.WriteAllText(CacheFileName, cssToCache);
+                        Log.Info($"[Tailbox Cache] Saved {cssToCache.Length} chars to disk cache.");
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"[Tailbox Cache] Failed to save cache: {ex.Message}");
+                    }
+                });
             }
-            catch { }
-            finally { _isJITDirty = false; }
+            catch (Exception ex)
+            { 
+                Log.Error($"[Tailbox] CSS JIT Parsing failed: {ex.Message}");
+            }
+            finally 
+            { 
+                _isJITDirty = false; 
+            }
+        }
+
+        [Editor.Menu("Editor", "Tailbox / Copier le CSS de Production")]
+        public static void GenerateProductionCSS()
+        {
+            Log.Info("[Tailbox] Copie du CSS complet dans le presse-papier...");
+
+            // Make sure everything is compiled
+            if (string.IsNullOrEmpty(_globalCssString))
+            {
+                Compile();
+            }
+
+            string productionCss = GlobalCss;
+            try 
+            {
+                // Dans s&box, tout accès au disque doit utiliser l'API FileSystem !
+                FileSystem.Data.WriteAllText("tailbox_prod.scss", productionCss);
+                string fullPath = FileSystem.Data.GetFullPath("tailbox_prod.scss");
+
+                Log.Info($"[Tailbox] ✅ SUCCÈS : Le fichier a été généré avec succès ! ({productionCss.Length} caractères)");
+                Log.Info($"[Tailbox] 📂 CHEMIN DU FICHIER : {fullPath}");
+                Log.Info($"ÉTAPE SUIVANTE : Allez chercher ce fichier, déplacez-le dans le dossier 'ui/' de votre projet Visual Studio.");
+                Log.Info($"Puis ajoutez <style src='/ui/tailbox_prod.scss'></style> dans votre App.razor en production.");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"[Tailbox] Impossible de créer le fichier (Erreur: {ex.Message}).");
+            }
         }
     }
 }

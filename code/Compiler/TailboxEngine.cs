@@ -35,6 +35,7 @@ namespace Tailbox.Compiler
         /// Caches CSS declarations from the last compile pass to allow delta-based dark mode generation.
         /// </summary>
         internal readonly Dictionary<string, string> LastDeclarations = new(256);
+        internal readonly Dictionary<string, int> PluginMatchCache = new(256, StringComparer.Ordinal);
 
         /// <summary>
         /// Global cache to avoid re-scanning plugins for tokens known not to be Tailbox utilities.
@@ -176,6 +177,7 @@ namespace Tailbox.Compiler
         public string Compile(HashSet<string> candidates, string selectorPrefix)
         {
             LastDeclarations.Clear();
+            PluginMatchCache.Clear();
             _nonMatchCache.Clear();
             
             var sb = new StringBuilder(16384); // Pre-allocate for ~16KB of CSS
@@ -210,17 +212,32 @@ namespace Tailbox.Compiler
                 if (lightDeclarations.TryGetValue(baseUtility, out var lightDecl))
                 {
                     string cssDeclarations = null;
-                    for (int i = 0; i < _plugins.Length; i++)
+                    if (PluginMatchCache.TryGetValue(baseUtility, out int pluginIndex))
                     {
-                        var result = _plugins[i].Parse(baseUtility);
-                        if (!string.IsNullOrEmpty(result))
+                        cssDeclarations = _plugins[pluginIndex].Parse(baseUtility);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < _plugins.Length; i++)
                         {
-                            cssDeclarations = result;
-                            break;
+                            var result = _plugins[i].Parse(baseUtility);
+                            if (!string.IsNullOrEmpty(result))
+                            {
+                                cssDeclarations = result;
+                                break;
+                            }
                         }
                     }
 
                     if (cssDeclarations == null) continue;
+
+                    bool isScopeDark = ThemeParser.CurrentColors == ThemeParser.DarkThemeColors;
+
+                    // Light-theme filter: skip dark-specific classes during the light pass
+                    if (isDarkVariant && !isScopeDark)
+                    {
+                        continue;
+                    }
 
                     // Skip if identical to light version, UNLESS it's a specific "dark:" variant
                     if (!isDarkVariant && string.Equals(lightDecl, cssDeclarations, StringComparison.Ordinal))
@@ -229,21 +246,33 @@ namespace Tailbox.Compiler
                     }
 
                     string sboxClassName = SanitizeClassName(candidate);
-                    if (sboxClassName != candidate) RenamedClasses[candidate] = sboxClassName;
+                    RenamedClasses[candidate] = sboxClassName;
 
                     string mSel = variantResult.SelectorModifier ?? "";
-                    string effectivePrefix = isDarkVariant ? "" : selectorPrefix;
+                    string effectivePrefix = selectorPrefix;
+                    string effectivePSel = pSel;
+                    
+                    if (isDarkVariant && effectivePrefix.Contains(".dark"))
+                    {
+                        effectivePSel = pSel.Replace(".dark ", "");
+                    }
 
                     if (!string.IsNullOrEmpty(variantResult.MediaQuery))
                     {
-                        sb.Append(variantResult.MediaQuery).Append(" { ").Append(effectivePrefix)
-                          .Append(pSel).Append('.').Append(sboxClassName).Append(mSel)
-                          .Append(" { ").Append(cssDeclarations).AppendLine(" } }");
+                        sb.Append(variantResult.MediaQuery).Append(" { ");
+                        // Descendant: .bubblegum .bg-primary
+                        sb.Append(effectivePrefix).Append(effectivePSel).Append('.').Append(sboxClassName).Append(mSel);
+                        sb.Append(", ");
+                        // Compound: .bubblegum.bg-primary
+                        sb.Append(effectivePrefix.TrimEnd()).Append(effectivePSel).Append('.').Append(sboxClassName).Append(mSel);
+                        sb.Append(" { ").Append(cssDeclarations).AppendLine(" } }");
                     }
                     else
                     {
-                        sb.Append(effectivePrefix).Append(pSel).Append('.').Append(sboxClassName)
-                          .Append(mSel).Append(" { ").Append(cssDeclarations).AppendLine(" }");
+                        sb.Append(effectivePrefix).Append(effectivePSel).Append('.').Append(sboxClassName).Append(mSel);
+                        sb.Append(", ");
+                        sb.Append(effectivePrefix.TrimEnd()).Append(effectivePSel).Append('.').Append(sboxClassName).Append(mSel);
+                        sb.Append(" { ").Append(cssDeclarations).AppendLine(" }");
                     }
                 }
             }
@@ -279,6 +308,7 @@ namespace Tailbox.Compiler
                     if (!string.IsNullOrEmpty(result))
                     {
                         cssDeclarations = result;
+                        PluginMatchCache[baseUtility] = i;
                         break;
                     }
                 }
@@ -293,7 +323,7 @@ namespace Tailbox.Compiler
             }
 
             string sboxClassName = SanitizeClassName(candidate);
-            if (sboxClassName != candidate) RenamedClasses[candidate] = sboxClassName;
+            RenamedClasses[candidate] = sboxClassName;
             
             string pSel = variantResult.ParentSelector ?? "";
             string mSel = variantResult.SelectorModifier ?? "";

@@ -20,6 +20,7 @@ namespace Tailbox.Compiler
     public abstract class TailboxPanel : PanelComponent
     {
         private string _lastTheme;
+        private string _lastColorTheme;
         internal static readonly System.Collections.Generic.HashSet<TailboxPanel> AllPanels = new();
 
         protected override void OnStart()
@@ -33,6 +34,7 @@ namespace Tailbox.Compiler
             InjectStylesheet();
             ApplyTheme();
             _lastTheme = TailboxRuntime.CurrentTheme;
+            _lastColorTheme = TailboxRuntime.ActiveColorTheme;
         }
 
         protected override void OnUpdate()
@@ -45,10 +47,11 @@ namespace Tailbox.Compiler
                 OnTailboxRecompiled();
             }
 
-            if (_lastTheme != TailboxRuntime.CurrentTheme)
+            if (_lastTheme != TailboxRuntime.CurrentTheme || _lastColorTheme != TailboxRuntime.ActiveColorTheme)
             {
                 ApplyTheme();
                 _lastTheme = TailboxRuntime.CurrentTheme;
+                _lastColorTheme = TailboxRuntime.ActiveColorTheme;
             }
         }
 
@@ -80,6 +83,21 @@ namespace Tailbox.Compiler
         protected virtual void ApplyTheme()
         {
             if (Panel == null) return;
+
+            // Optional: reset old color themes. It's safer to clear previous theme class instead of replacing the whole string.
+            // But doing a removeclass on all possible available color themes if they changed might be heavy.
+            // s&box UI handles multiple identical classes correctly, but removing old classes is good.
+            // A simpler way: just remove all string names from AvailableThemes + add the new one.
+            foreach (var t in TailboxRuntime.AvailableColorThemes)
+            {
+                if (!string.IsNullOrEmpty(t)) Panel.RemoveClass(t);
+            }
+
+            var activeTheme = TailboxRuntime.ActiveColorTheme;
+            if (!string.IsNullOrEmpty(activeTheme))
+            {
+                Panel.AddClass(activeTheme);
+            }
 
             if (TailboxRuntime.CurrentTheme == "dark")
             {
@@ -175,7 +193,7 @@ namespace Tailbox.Compiler
                 
                 if (TailboxRuntime._isJITDirty)
                 {
-                    TailboxRuntime.CommitJIT();
+                    TailboxRuntime.RequestCommit();
                 }
 
                 if (prevSheet != TailboxRuntime.ParsedStyleSheet)
@@ -201,7 +219,7 @@ namespace Tailbox.Compiler
                 // Same: if classes were discovered by a state change (e.g., conditional Razor "if")
                 if (TailboxRuntime._isJITDirty)
                 {
-                    TailboxRuntime.CommitJIT();
+                    TailboxRuntime.RequestCommit();
                 }
 
                 if (prevSheet != TailboxRuntime.ParsedStyleSheet)
