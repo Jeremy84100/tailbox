@@ -105,6 +105,7 @@ namespace Tailbox.Compiler
 
         public static ConcurrentDictionary<string, string> RenamedClasses { get; private set; } = new(StringComparer.Ordinal);
         public static ConcurrentDictionary<string, string> InverseRenamedClasses { get; private set; } = new(StringComparer.Ordinal);
+        public static bool IsCliMode { get; private set; } = false;
 
         public static string GlobalCss
         {
@@ -159,47 +160,84 @@ namespace Tailbox.Compiler
             }
 
             // ═══════════════════════════════════════════════════════════════
-            // CSS CACHE: Load cached CSS from disk for instant styling
+            // CLI DETECTION: Are we using main.scss or tailbox_prod.scss?
             // ═══════════════════════════════════════════════════════════════
             bool cacheLoaded = false;
-            try
+            var prodFiles = FileSystem.Mounted.FindFile("/", "tailbox_prod.scss", true);
+            var mainFiles = FileSystem.Mounted.FindFile("/", "main.scss", true);
+            
+            if (prodFiles.Any())
             {
-                if (FileSystem.Data.FileExists(CacheFileName))
+                Log.Info("[Tailbox] ✅ Fichier de Production.scss détecté ! Désactivation du chargement C# pour le laisser au navigateur (0ms).");
+                _globalCssString = "/* Base styles loaded via tailbox_prod.scss */";
+                _globalCssBuilder = new System.Text.StringBuilder(_globalCssString, 4096);
+                ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(""); // Vide !
+                IsCliMode = true;
+                cacheLoaded = true;
+            }
+            else if (mainFiles.Any())
+            {
+                string mainScssPath = mainFiles.First();
+                Log.Info($"[Tailbox] ✅ CLI {mainScssPath} détecté ! Lecture du fichier et désactivation du JIT C#.");
+                
+                try
                 {
                     stepWatch.Restart();
-                    string cachedCss = FileSystem.Data.ReadAllText(CacheFileName);
+                    string cliCss = FileSystem.Mounted.ReadAllText(mainScssPath);
                     
-                    if (FileSystem.Mounted.FileExists("tailbox_prod.scss") || FileSystem.Mounted.FileExists("ui/tailbox_prod.scss"))
+                    if (!string.IsNullOrEmpty(cliCss))
                     {
-                        Log.Info("[Tailbox] ✅ Fichier de Production détecté ! Désactivation du chargement C# pour le laisser au navigateur (0ms).");
-                        _globalCssString = "/* Base styles loaded via tailbox_prod.scss */";
-                        _globalCssBuilder = new System.Text.StringBuilder(_globalCssString, 4096);
-                        ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(""); // Vide !
-                        cacheLoaded = true;
-                    }
-                    else if (!string.IsNullOrEmpty(cachedCss) && cachedCss.Length > 100)
-                    {
-                        // Set _globalCssString to non-null to prevent Compile() re-entry.
-                        // BUT keep _globalCssBuilder as a CLEAN placeholder so that 
-                        // CompileFromExtracted doesn't treat the cache as "recovered JIT styles"
-                        // and concatenate it with the fresh compilation (which would double the CSS).
-                        _globalCssString = cachedCss;
-                        _globalCssBuilder = new System.Text.StringBuilder(16384);
+                        _globalCssString = cliCss;
+                        _globalCssBuilder = new System.Text.StringBuilder(cliCss.Length + 4096);
                         
-                        var cacheParseWatch = System.Diagnostics.Stopwatch.StartNew();
-                        ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(cachedCss);
-                        cacheParseWatch.Stop();
+                        var parseWatch = System.Diagnostics.Stopwatch.StartNew();
+                        ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(cliCss);
+                        parseWatch.Stop();
                         
                         cacheLoaded = true;
-                        _cachedCssFromDisk = cachedCss;
-                        Log.Info($"[Tailbox Cache] Loaded {cachedCss.Length} chars from cache in {cacheParseWatch.ElapsedMilliseconds}ms. Styles applied instantly!");
+                        IsCliMode = true;
+                        Log.Info($"[Tailbox] CLI CSS chargé depuis {mainScssPath} ({cliCss.Length} chars) en {parseWatch.ElapsedMilliseconds}ms. Styles appliqués!");
                     }
                 }
+                catch (Exception ex)
+                {
+                    Log.Error($"[Tailbox] Erreur lors de la lecture de {mainScssPath} : {ex.Message}");
+                }
             }
-            catch (Exception ex)
+
+            // ═══════════════════════════════════════════════════════════════
+            // CSS CACHE: Load cached CSS from disk for instant styling (if JS/C# JIT is used)
+            // ═══════════════════════════════════════════════════════════════
+            if (!IsCliMode)
             {
-                Log.Warning($"[Tailbox Cache] Failed to load cache: {ex.Message}");
+                try
+                {
+                    if (FileSystem.Data.FileExists(CacheFileName))
+                    {
+                        stepWatch.Restart();
+                        string cachedCss = FileSystem.Data.ReadAllText(CacheFileName);
+                        
+                        if (!string.IsNullOrEmpty(cachedCss) && cachedCss.Length > 100)
+                        {
+                            _globalCssString = cachedCss;
+                            _globalCssBuilder = new System.Text.StringBuilder(16384);
+                            
+                            var cacheParseWatch = System.Diagnostics.Stopwatch.StartNew();
+                            ParsedStyleSheet = Sandbox.UI.StyleSheet.FromString(cachedCss);
+                            cacheParseWatch.Stop();
+                            
+                            cacheLoaded = true;
+                            _cachedCssFromDisk = cachedCss;
+                            Log.Info($"[Tailbox Cache] Loaded {cachedCss.Length} chars from cache in {cacheParseWatch.ElapsedMilliseconds}ms. Styles applied instantly!");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"[Tailbox Cache] Failed to load cache: {ex.Message}");
+                }
             }
+
 
             if (!cacheLoaded)
             {
@@ -210,6 +248,8 @@ namespace Tailbox.Compiler
             }
 
             Log.Info($"[Tailbox Diagnostic] ---> MAIN THREAD INIT FINISHED IN {totalWatch.ElapsedMilliseconds}ms <--- (Background Task starting)");
+
+            if (IsCliMode) return;
 
             _ = Sandbox.GameTask.RunInThreadAsync(async () =>
             {
@@ -452,6 +492,12 @@ namespace Tailbox.Compiler
             sanitizedClass = null;
             if (string.IsNullOrEmpty(rawClass)) return false;
             
+            if (IsCliMode)
+            {
+                sanitizedClass = TailboxEngine.SanitizeClassName(rawClass);
+                return true;
+            }
+
             if (_nonTailboxClassesCache.ContainsKey(rawClass)) return false;
             if (RenamedClasses.TryGetValue(rawClass, out sanitizedClass)) return true;
             if (InverseRenamedClasses.ContainsKey(rawClass)) return false; 
@@ -548,6 +594,8 @@ namespace Tailbox.Compiler
 
         public static void RequestCommit()
         {
+            if (IsCliMode) return;
+
             // NEW: Prevent timer starvation. Only reset the timer if we don't already have a pending commit.
             // This ensures the commit WILL happen even if components keep spamming requests.
             if (!_commitRequested)
@@ -560,9 +608,57 @@ namespace Tailbox.Compiler
             _commitRequested = true;
         }
 
+        private static string _lastCliContent;
+        private static Sandbox.RealTimeSince _timeSinceCliCheck;
+
         [Event("tick")]
         public static void OnFrame()
         {
+            // ═══════════════════════════════════════════════════════════
+            // CLI WATCHER: Detect if main.scss changed on disk (Editor only)
+            // ═══════════════════════════════════════════════════════════
+            if ( IsCliMode && Game.IsEditor && _timeSinceCliCheck > 1.0f )
+            {
+                _timeSinceCliCheck = 0;
+
+                var mainFiles = FileSystem.Mounted.FindFile( "/", "main.scss", true );
+                if ( mainFiles.Any() )
+                {
+                    var path = mainFiles.First();
+                    
+                    try
+                    {
+                        // Use a fast check (like file size) before reading the whole string?
+                        // Actually, for 50KB, reading is fine.
+                        string currentContent = FileSystem.Mounted.ReadAllText( path );
+                        
+                        // Only reload if the content actually changed
+                        if ( !string.IsNullOrEmpty( currentContent ) && currentContent != _lastCliContent )
+                        {
+                            if ( _lastCliContent != null ) // Don't log the initial load
+                            {
+                                Log.Info( $"[Tailbox] 🔄 Changement détecté dans {path} ! Rechargement..." );
+                            }
+                            
+                            _lastCliContent = currentContent;
+
+                            lock ( _jitLock )
+                            {
+                                _globalCssString = currentContent;
+                                _globalCssBuilder = new System.Text.StringBuilder( currentContent.Length + 4096 );
+                                _globalCssBuilder.Append( currentContent );
+                                _isJITDirty = true;
+                            }
+                            CommitJIT();
+                        }
+                    }
+                    catch ( Exception ex )
+                    {
+                        // Ignore read errors (file might be locked by CLI)
+                    }
+                }
+            }
+
             if (_commitRequested && _isJITDirty)
             {
                 _commitRequested = false;

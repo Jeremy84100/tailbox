@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
+#if !CLI
 using Sandbox;
+#endif
+
 
 namespace Tailbox.Compiler
 {
@@ -87,7 +90,10 @@ namespace Tailbox.Compiler
             var themeMatch = ThemeDirectiveRegex.Match(cssContent);
             string theme = themeMatch.Success ? themeMatch.Groups[1].Value.Trim() : "";
 
+#if !CLI
             TailboxRuntime.UpdateDefaultsFromScss(mode, theme);
+#endif
+
 
             // 2. Discover Selector Blocks and Palettes
             ColorThemes.Clear();

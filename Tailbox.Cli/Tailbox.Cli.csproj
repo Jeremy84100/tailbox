@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>tailbox</ToolCommandName>
+    <PackageId>tailbox</PackageId>
+    <Version>1.0.4</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>CLI</DefineConstants>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="..\code\Compiler\**\*.cs" 
+             Exclude="..\code\Compiler\TailboxRuntime.cs;..\code\Compiler\TailboxPanel.cs;..\code\Compiler\TailboxWidget.cs;..\code\Compiler\TailboxThemeProvider.cs" />
+  </ItemGroup>
+</Project>

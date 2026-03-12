@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+#if !CLI
 using Sandbox;
+#endif
+
 
 namespace Tailbox.Compiler
 {

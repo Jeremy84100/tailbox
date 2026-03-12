@@ -21,11 +21,8 @@ namespace Tailbox.Compiler.Plugins
 
             ReadOnlySpan<char> value = span.Slice(7);
 
-            return value switch
-            {
-                "none" or "text" or "all" or "auto" => "/* user-select: unsupported in s&box */",
-                _ => null
-            };
+            return null;
+
         }
     }
 }

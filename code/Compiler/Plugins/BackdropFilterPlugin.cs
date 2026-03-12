@@ -30,26 +30,27 @@ namespace Tailbox.Compiler.Plugins
 
             if (span.SequenceEqual("backdrop-filter-none")) return string.Concat("backdrop-filter: none", importantSuffix);
             
-            if (span.StartsWith("backdrop-blur-")) 
-                return string.Concat("backdrop-filter-blur: ", ResolveTheme(span.Slice(14), DefaultTheme.Blur), importantSuffix);
+            if (span.StartsWith("backdrop-blur-") && span.Length > 14) 
+                return string.Concat("backdrop-filter: blur(", ResolveTheme(span.Slice(14), DefaultTheme.Blur), ")", importantSuffix);
             
-            if (span.StartsWith("backdrop-brightness-")) 
-                return string.Concat("backdrop-filter-brightness: ", ResolveTheme(span.Slice(20), DefaultTheme.Brightness), importantSuffix);
+            if (span.StartsWith("backdrop-brightness-") && span.Length > 20) 
+                return string.Concat("backdrop-filter: brightness(", ResolveTheme(span.Slice(20), DefaultTheme.Brightness), ")", importantSuffix);
             
-            if (span.StartsWith("backdrop-contrast-")) 
-                return string.Concat("backdrop-filter-contrast: ", ResolveTheme(span.Slice(18), DefaultTheme.Contrast), importantSuffix);
+            if (span.StartsWith("backdrop-contrast-") && span.Length > 18) 
+                return string.Concat("backdrop-filter: contrast(", ResolveTheme(span.Slice(18), DefaultTheme.Contrast), ")", importantSuffix);
             
-            if (span.StartsWith("backdrop-hue-rotate-")) 
-                return string.Concat("backdrop-filter-hue-rotate: ", ResolveTheme(span.Slice(20), DefaultTheme.HueRotate), importantSuffix);
+            if (span.StartsWith("backdrop-hue-rotate-") && span.Length > 20) 
+                return string.Concat("backdrop-filter: hue-rotate(", ResolveTheme(span.Slice(20), DefaultTheme.HueRotate), ")", importantSuffix);
             
-            if (span.StartsWith("backdrop-invert-")) 
-                return string.Concat("backdrop-filter-invert: ", ResolveTheme(span.Slice(16), DefaultTheme.Invert), importantSuffix);
+            if (span.StartsWith("backdrop-invert-") && span.Length > 16) 
+                return string.Concat("backdrop-filter: invert(", ResolveTheme(span.Slice(16), DefaultTheme.Invert), ")", importantSuffix);
             
-            if (span.StartsWith("backdrop-saturate-")) 
-                return string.Concat("backdrop-filter-saturate: ", ResolveTheme(span.Slice(18), DefaultTheme.Saturate), importantSuffix);
+            if (span.StartsWith("backdrop-saturate-") && span.Length > 18) 
+                return string.Concat("backdrop-filter: saturate(", ResolveTheme(span.Slice(18), DefaultTheme.Saturate), ")", importantSuffix);
             
-            if (span.StartsWith("backdrop-sepia-")) 
-                return string.Concat("backdrop-filter-sepia: ", ResolveTheme(span.Slice(15), DefaultTheme.Sepia), importantSuffix);
+            if (span.StartsWith("backdrop-sepia-") && span.Length > 15) 
+                return string.Concat("backdrop-filter: sepia(", ResolveTheme(span.Slice(15), DefaultTheme.Sepia), ")", importantSuffix);
+
 
             return null;
         }

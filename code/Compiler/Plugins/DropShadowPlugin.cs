@@ -31,7 +31,7 @@ namespace Tailbox.Compiler.Plugins
             {
                 if (DefaultTheme.DropShadow.TryGetValue("DEFAULT", out string defaultVal))
                 {
-                    return string.Concat("filter-drop-shadow: ", defaultVal, importantSuffix);
+                    return string.Concat("filter: drop-shadow(", defaultVal, ")", importantSuffix);
                 }
                 return null;
             }
@@ -50,15 +50,15 @@ namespace Tailbox.Compiler.Plugins
                         {
                             replaced[i] = inner[i] == '_' ? ' ' : inner[i];
                         }
-                        return string.Concat("filter-drop-shadow: ", replaced, importantSuffix);
+                        return string.Concat("filter: drop-shadow(", replaced, ")", importantSuffix);
                     }
-                    return string.Concat("filter-drop-shadow: ", inner, importantSuffix);
+                    return string.Concat("filter: drop-shadow(", inner, ")", importantSuffix);
                 }
                 
                 string keyStr = key.ToString();
                 if (DefaultTheme.DropShadow.TryGetValue(keyStr, out string val))
                 {
-                    return string.Concat("filter-drop-shadow: ", val, importantSuffix);
+                    return string.Concat("filter: drop-shadow(", val, ")", importantSuffix);
                 }
             }
 

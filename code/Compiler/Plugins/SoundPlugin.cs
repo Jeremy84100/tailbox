@@ -28,12 +28,12 @@ namespace Tailbox.Compiler.Plugins
             ReadOnlySpan<char> property;
             ReadOnlySpan<char> nameSpan;
 
-            if (span.StartsWith("sound-in-"))
+            if (span.StartsWith("sound-in-") && span.Length > 9)
             {
                 property = "sound-in: \"";
                 nameSpan = span.Slice(9);
             }
-            else if (span.StartsWith("sound-out-"))
+            else if (span.StartsWith("sound-out-") && span.Length > 10)
             {
                 property = "sound-out: \"";
                 nameSpan = span.Slice(10);

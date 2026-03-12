@@ -1,0 +1,11 @@
+# .gitignore for Tailbox
+bin/
+obj/
+nupkg/
+*.nupkg
+*.suo
+*.user
+.vs/
+.idea/
+.vscode/
+code/main.scss

@@ -204,10 +204,10 @@ namespace Tailbox.Compiler
                     continue;
 
                 var variantResult = VariantManager.ParseVariants(candidate);
+                uint vFlags = variantResult.Flags;
                 string baseUtility = variantResult.BaseUtility;
 
-                string pSel = variantResult.ParentSelector ?? "";
-                bool isDarkVariant = pSel.Contains(".dark");
+                bool isDarkVariant = (vFlags & (uint)VariantManager.VariantType.Dark) != 0;
 
                 if (lightDeclarations.TryGetValue(baseUtility, out var lightDecl))
                 {
@@ -224,6 +224,7 @@ namespace Tailbox.Compiler
                             if (!string.IsNullOrEmpty(result))
                             {
                                 cssDeclarations = result;
+                                PluginMatchCache[baseUtility] = i;
                                 break;
                             }
                         }
@@ -234,36 +235,30 @@ namespace Tailbox.Compiler
                     bool isScopeDark = ThemeParser.CurrentColors == ThemeParser.DarkThemeColors;
 
                     // Light-theme filter: skip dark-specific classes during the light pass
-                    if (isDarkVariant && !isScopeDark)
-                    {
-                        continue;
-                    }
+                    if (isDarkVariant && !isScopeDark) continue;
 
                     // Skip if identical to light version, UNLESS it's a specific "dark:" variant
-                    if (!isDarkVariant && string.Equals(lightDecl, cssDeclarations, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
+                    if (!isDarkVariant && string.Equals(lightDecl, cssDeclarations, StringComparison.Ordinal)) continue;
 
                     string sboxClassName = SanitizeClassName(candidate);
                     RenamedClasses[candidate] = sboxClassName;
 
+                    string pSel = variantResult.ParentSelector ?? "";
                     string mSel = variantResult.SelectorModifier ?? "";
                     string effectivePrefix = selectorPrefix;
                     string effectivePSel = pSel;
                     
-                    if (isDarkVariant && effectivePrefix.Contains(".dark"))
+                    // Specific logic for redundant .dark selectors
+                    if (isDarkVariant && effectivePrefix.AsSpan().Contains(".dark", StringComparison.Ordinal))
                     {
-                        effectivePSel = pSel.Replace(".dark ", "");
+                        effectivePSel = ""; // Already inside a .dark scope
                     }
 
                     if (!string.IsNullOrEmpty(variantResult.MediaQuery))
                     {
                         sb.Append(variantResult.MediaQuery).Append(" { ");
-                        // Descendant: .bubblegum .bg-primary
                         sb.Append(effectivePrefix).Append(effectivePSel).Append('.').Append(sboxClassName).Append(mSel);
                         sb.Append(", ");
-                        // Compound: .bubblegum.bg-primary
                         sb.Append(effectivePrefix.TrimEnd()).Append(effectivePSel).Append('.').Append(sboxClassName).Append(mSel);
                         sb.Append(" { ").Append(cssDeclarations).AppendLine(" } }");
                     }
@@ -293,6 +288,7 @@ namespace Tailbox.Compiler
                 return false;
 
             var variantResult = VariantManager.ParseVariants(candidate);
+            uint vFlags = variantResult.Flags;
             string baseUtility = variantResult.BaseUtility;
 
             // 1. Check decl cache for shared base utilities (e.g. hover:bg-red and bg-red)
@@ -329,7 +325,7 @@ namespace Tailbox.Compiler
             string mSel = variantResult.SelectorModifier ?? "";
 
             // Light-theme filter: skip dark-specific classes during the primary pass
-            if (string.IsNullOrEmpty(selectorPrefix) && pSel.Contains(".dark"))
+            if (string.IsNullOrEmpty(selectorPrefix) && (vFlags & (uint)VariantManager.VariantType.Dark) != 0)
             {
                 return false;
             }
@@ -360,12 +356,12 @@ namespace Tailbox.Compiler
         /// This method is performance-critical. It uses <see cref="Span{T}"/> and <see langword="stackalloc"/> 
         /// to maintain zero-allocation for standard length tokens.
         /// </remarks>
-        private static string SanitizeClassName(string className)
+        public static string SanitizeClassName(string className)
         {
             if (string.IsNullOrEmpty(className)) return className;
             
             var span = className.AsSpan();
-            if (span.IndexOfAny(":/[].,#()!%") == -1) return className;
+            if (span.IndexOfAny(":/[].,#()!%=") == -1) return className;
 
             int colonCount = 0;
             for (int i = 0; i < span.Length; i++) if (span[i] == ':') colonCount++;
@@ -389,27 +385,27 @@ namespace Tailbox.Compiler
         /// <summary>
         /// Implementation detail to write sanitized chars into a buffer without duplicating logic.
         /// </summary>
-        private static void WriteSanitized(ReadOnlySpan<char> input, Span<char> output)
+    private static void WriteSanitized(ReadOnlySpan<char> input, Span<char> output)
+    {
+        int idx = 0;
+        for (int i = 0; i < input.Length; i++)
         {
-            int idx = 0;
-            for (int i = 0; i < input.Length; i++)
+            char c = input[i];
+            switch (c)
             {
-                char c = input[i];
-                switch (c)
-                {
-                    case ':':
-                        output[idx++] = '-';
-                        output[idx++] = '-';
-                        break;
-                    case '/': case '[': case ']': case '.': case ',':
-                    case '#': case '(': case ')': case '!': case '%':
-                        output[idx++] = '_';
-                        break;
-                    default:
-                        output[idx++] = c;
-                        break;
-                }
+                case ':':
+                    output[idx++] = '-';
+                    output[idx++] = '-';
+                    break;
+                case '/': case '[': case ']': case '.': case ',':
+                case '#': case '(': case ')': case '!': case '%': case '=':
+                    output[idx++] = '_';
+                    break;
+                default:
+                    output[idx++] = c;
+                    break;
             }
         }
+    }
     }
 }

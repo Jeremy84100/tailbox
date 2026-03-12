@@ -59,14 +59,14 @@ namespace Tailbox.Compiler.Plugins
                 return string.Concat("animation: ", themeVal, importantSuffix);
             }
 
-            if (suffix.StartsWith("delay-"))
+            if (suffix.StartsWith("delay-") && suffix.Length > 6)
             {
                 ReadOnlySpan<char> delaySuffix = suffix.Slice(6);
                 string delayValue = ResolveAndCleanTimeValue(delaySuffix);
                 if (delayValue != null) return string.Concat("animation-delay: ", delayValue, importantSuffix);
             }
 
-            if (suffix.StartsWith("duration-"))
+            if (suffix.StartsWith("duration-") && suffix.Length > 9)
             {
                 ReadOnlySpan<char> durationSuffix = suffix.Slice(9);
                 string durationValue = ResolveAndCleanTimeValue(durationSuffix);

@@ -21,13 +21,8 @@ namespace Tailbox.Compiler.Plugins
 
             ReadOnlySpan<char> value = span.Slice(6);
 
-            return value switch
-            {
-                "none" or "auto" or "pan-x" or "pan-left" or "pan-right" or
-                "pan-y" or "pan-up" or "pan-down" or "pinch-zoom" or "manipulation"
-                    => "/* touch-action: unsupported in s&box */",
-                _ => null
-            };
+            return null;
+
         }
     }
 }
