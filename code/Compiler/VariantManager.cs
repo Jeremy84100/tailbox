@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Text;
 
 namespace Tailbox.Compiler
 {
@@ -8,10 +9,6 @@ namespace Tailbox.Compiler
     /// Represents the immutable result of a complex Tailbox utility class parsing operation.
     /// This structure holds all bits required to build a valid CSS rule.
     /// </summary>
-    /// <remarks>
-    /// This is a readonly struct to ensure it can be passed by value efficiently and remains
-    /// thread-safe. It is the primary output of the <see cref="VariantManager"/>.
-    /// </remarks>
     public readonly struct VariantResult : IEquatable<VariantResult>
     {
         public readonly string BaseUtility;
@@ -19,7 +16,6 @@ namespace Tailbox.Compiler
         public readonly string ParentSelector;
         public readonly string MediaQuery;
 
-        // Internal flags for fast logic check inside the engine without string comparisons
         internal readonly uint Flags;
 
         public VariantResult(string baseUtility, string selectorModifier = "", string parentSelector = "", string mediaQuery = null, uint flags = 0)
@@ -40,39 +36,11 @@ namespace Tailbox.Compiler
 
     public static class VariantManager
     {
-        // ─── Static String Pool (Zero-Allocation for common bits) ────────────────
-
-        private static readonly string[] _modifierPool = new string[32];
-        private static readonly string[] _parentPool = new string[32];
-        
-        // We also pool the BaseUtility strings to ensure "bg-red-500" is the SAME object 
-        // across all variants, saving massive amounts of memory.
-        private static readonly Dictionary<int, string> _utilityPool = new(512);
-        private static readonly object _utilityLock = new();
-
-        static VariantManager()
-        {
-            // Pre-fill pools for common single variants
-            _modifierPool[(int)Log2(1 << 0)] = ":hover";
-            _modifierPool[(int)Log2(1 << 1)] = ":focus";
-            _modifierPool[(int)Log2(1 << 2)] = ":active";
-            _modifierPool[(int)Log2(1 << 3)] = ":first-child";
-            _modifierPool[(int)Log2(1 << 4)] = ":last-child";
-            _modifierPool[(int)Log2(1 << 11)] = ".disabled";
-
-            _parentPool[(int)Log2(1 << 19)] = ".dark ";
-            _parentPool[(int)Log2(1 << 20)] = ".light ";
-            _parentPool[(int)Log2(1 << 21)] = ".group:hover ";
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int Log2(uint v) => System.Numerics.BitOperations.Log2(v);
-
         // ─── Cache ──────────────────────────────────────────────────────────────
 
         [ThreadStatic]
         private static Dictionary<int, CacheEntry> _cache;
-        private static Dictionary<int, CacheEntry> Cache => _cache ??= new Dictionary<int, CacheEntry>(512);
+        private static Dictionary<int, CacheEntry> Cache => _cache ??= new Dictionary<int, CacheEntry>(1024);
 
         private struct CacheEntry
         {
@@ -80,20 +48,33 @@ namespace Tailbox.Compiler
             public VariantResult Result;
         }
 
+        private static readonly Dictionary<int, string> _utilityPool = new(1024);
+        private static readonly object _utilityLock = new();
+
         [Flags]
         public enum VariantType : uint
         {
             None = 0,
+            
+            // Native Pseudo-Classes (0-18)
             Hover = 1 << 0, Focus = 1 << 1, Active = 1 << 2, First = 1 << 3,
             Last = 1 << 4, OnlyChild = 1 << 5, Empty = 1 << 6, Even = 1 << 7,
             Odd = 1 << 8, Before = 1 << 9, After = 1 << 10,
+            
             Disabled = 1 << 11, Placeholder = 1 << 12, FocusWithin = 1 << 13,
             FocusVisible = 1 << 14, Checked = 1 << 15, Open = 1 << 16,
             Invalid = 1 << 17, Required = 1 << 18,
-            Dark = 1 << 19, Light = 1 << 20, GroupHover = 1 << 21,
-            GroupFocus = 1 << 22, GroupActive = 1 << 23, PeerHover = 1 << 24,
-            PeerFocus = 1 << 25, PeerActive = 1 << 26
+            
+            // Context/Parent Selectors (19-26)
+            Dark = 1 << 19, Light = 1 << 20, 
+            GroupHover = 1 << 21, GroupFocus = 1 << 22, GroupActive = 1 << 23, 
+            PeerHover = 1 << 24, PeerFocus = 1 << 25, PeerActive = 1 << 26,
+            
+            Important = 1u << 30, Complex = 1u << 31
         }
+
+        private const uint SelectorMask = 0x0007FFFF; // Bits 0-18
+        private const uint ParentMask   = 0x07F80000; // Bits 19-26
 
         // ─── High Performance Parsing ───────────────────────────────────────────
 
@@ -101,47 +82,64 @@ namespace Tailbox.Compiler
         {
             if (classToken.IsEmpty) return new VariantResult(string.Empty);
 
-            // 1. Check Cache (Zero allocations)
-            int tokenHash = string.GetHashCode(classToken);
+            int tokenHash = GetSpanHash(classToken);
             var cache = Cache;
             if (cache.TryGetValue(tokenHash, out var entry) && classToken.SequenceEqual(entry.Key.AsSpan()))
                 return entry.Result;
 
-            // 2. Locate Base Utility (Back-to-Front scan)
-            int lastColon = classToken.LastIndexOf(':');
-            if (lastColon == -1)
-            {
-                string baseUtility = GetPooledUtility(classToken);
-                var res = new VariantResult(baseUtility);
-                cache[tokenHash] = new CacheEntry { Key = baseUtility, Result = res };
-                return res;
-            }
-
-            // 3. Extract Base Utility String (Pooled)
-            string pooledBase = GetPooledUtility(classToken.Slice(lastColon + 1));
+            int lastColon = FindLastColonSkipBrackets(classToken);
+            ReadOnlySpan<char> utilityPart = lastColon == -1 ? classToken : classToken.Slice(lastColon + 1);
             
-            // 4. Parse Variants (Single Pass)
             uint flags = 0;
-            var variantsPart = classToken.Slice(0, lastColon);
             
-            // Stack buffers for complex stuff (data-*, aria-*)
-            Span<char> selBuf = stackalloc char[64]; int selLen = 0;
-            Span<char> prntBuf = stackalloc char[64]; int prntLen = 0;
-
-            while (variantsPart.Length > 0)
+            // Handle !important (prefix or suffix)
+            if (utilityPart.Length > 0 && utilityPart[0] == '!')
             {
-                int nextColon = variantsPart.IndexOf(':');
-                ReadOnlySpan<char> variant = nextColon == -1 ? variantsPart : variantsPart.Slice(0, nextColon);
-                
-                uint flag = (uint)GetVariantFlag(variant);
-                if (flag != 0) flags |= flag;
-                else ParseComplexVariant(variant, selBuf, ref selLen, prntBuf, ref prntLen);
-
-                if (nextColon == -1) break;
-                variantsPart = variantsPart.Slice(nextColon + 1);
+                flags |= (uint)VariantType.Important;
+                utilityPart = utilityPart.Slice(1);
+            }
+            else if (utilityPart.Length > 0 && utilityPart[^1] == '!')
+            {
+                flags |= (uint)VariantType.Important;
+                utilityPart = utilityPart.Slice(0, utilityPart.Length - 1);
             }
 
-            // 5. Build Result (Optimized String Selection)
+            string pooledBase = GetPooledUtility(utilityPart);
+            
+            Span<char> selBuf = stackalloc char[256]; int selLen = 0;
+            Span<char> prntBuf = stackalloc char[256]; int prntLen = 0;
+
+            if (lastColon != -1)
+            {
+                var variantsPart = classToken.Slice(0, lastColon);
+                int start = 0;
+                int bracketLevel = 0;
+
+                for (int i = 0; i <= variantsPart.Length; i++)
+                {
+                    if (i < variantsPart.Length)
+                    {
+                        if (variantsPart[i] == '[') bracketLevel++;
+                        else if (variantsPart[i] == ']') bracketLevel--;
+                    }
+
+                    if (i == variantsPart.Length || (variantsPart[i] == ':' && bracketLevel == 0))
+                    {
+                        var variant = variantsPart.Slice(start, i - start);
+                        if (variant.Length > 0)
+                        {
+                            int slashIdx = variant.IndexOf('/');
+                            var cleanVariant = slashIdx == -1 ? variant : variant.Slice(0, slashIdx);
+
+                            uint flag = (uint)GetVariantFlag(cleanVariant);
+                            if (flag != 0) flags |= flag;
+                            else ParseComplexVariant(variant, selBuf, ref selLen, prntBuf, ref prntLen);
+                        }
+                        start = i + 1;
+                    }
+                }
+            }
+
             string selMod = ResolveModifierString(flags, selBuf, selLen);
             string prntSel = ResolveParentString(flags, prntBuf, prntLen);
 
@@ -150,9 +148,32 @@ namespace Tailbox.Compiler
             return finalResult;
         }
 
+        private static int FindLastColonSkipBrackets(ReadOnlySpan<char> span)
+        {
+            int bracketLevel = 0;
+            for (int i = span.Length - 1; i >= 0; i--)
+            {
+                char c = span[i];
+                if (c == ']') bracketLevel++;
+                else if (c == '[') bracketLevel--;
+                else if (c == ':' && bracketLevel == 0) return i;
+            }
+            return -1;
+        }
+
+        private static int GetSpanHash(ReadOnlySpan<char> span)
+        {
+            unchecked
+            {
+                int hash = 17;
+                foreach (char c in span) hash = hash * 31 + c;
+                return hash;
+            }
+        }
+
         private static string GetPooledUtility(ReadOnlySpan<char> utility)
         {
-            int hash = string.GetHashCode(utility);
+            int hash = GetSpanHash(utility);
             lock (_utilityLock)
             {
                 if (_utilityPool.TryGetValue(hash, out var s)) return s;
@@ -162,173 +183,155 @@ namespace Tailbox.Compiler
             }
         }
 
-        private static readonly Dictionary<uint, string> _compoundModifierCache = new();
-        private static readonly Dictionary<uint, string> _compoundParentCache = new();
-        private static readonly object _compoundLock = new();
-
         private static string ResolveModifierString(uint flags, ReadOnlySpan<char> custom, int customLen)
         {
-            // 1. Single flag pool path (fastest)
-            if (customLen == 0 && System.Numerics.BitOperations.PopCount(flags & 0x7FFFF) == 1)
-            {
-                int index = Log2(flags & 0x7FFFF);
-                if (index < _modifierPool.Length && _modifierPool[index] != null)
-                    return _modifierPool[index];
-            }
+            uint mFlags = flags & SelectorMask;
+            if (mFlags == 0 && customLen == 0) return string.Empty;
 
-            // 2. Compound cache path (no custom selector)
-            if (customLen == 0)
-            {
-                uint mFlags = flags & 0x7FFFF;
-                lock (_compoundLock)
-                {
-                    if (_compoundModifierCache.TryGetValue(mFlags, out var cached)) return cached;
-                    
-                    var sb = new System.Text.StringBuilder();
-                    if ((mFlags & (uint)VariantType.Hover) != 0) sb.Append(":hover");
-                    if ((mFlags & (uint)VariantType.Focus) != 0) sb.Append(":focus");
-                    if ((mFlags & (uint)VariantType.Active) != 0) sb.Append(":active");
-                    if ((mFlags & (uint)VariantType.First) != 0) sb.Append(":first-child");
-                    if ((mFlags & (uint)VariantType.Last) != 0) sb.Append(":last-child");
-                    if ((mFlags & (uint)VariantType.Disabled) != 0) sb.Append(".disabled");
-                    
-                    var result = sb.ToString();
-                    _compoundModifierCache[mFlags] = result;
-                    return result;
-                }
-            }
+            var sb = new StringBuilder();
+            if ((mFlags & (uint)VariantType.Hover) != 0) sb.Append(":hover");
+            if ((mFlags & (uint)VariantType.Focus) != 0) sb.Append(":focus");
+            if ((mFlags & (uint)VariantType.Active) != 0) sb.Append(":active");
+            if ((mFlags & (uint)VariantType.First) != 0) sb.Append(":first-child");
+            if ((mFlags & (uint)VariantType.Last) != 0) sb.Append(":last-child");
+            if ((mFlags & (uint)VariantType.OnlyChild) != 0) sb.Append(":only-child");
+            if ((mFlags & (uint)VariantType.Empty) != 0) sb.Append(":empty");
+            if ((mFlags & (uint)VariantType.Even) != 0) sb.Append(":nth-child(even)");
+            if ((mFlags & (uint)VariantType.Odd) != 0) sb.Append(":nth-child(odd)");
+            if ((mFlags & (uint)VariantType.Before) != 0) sb.Append("::before");
+            if ((mFlags & (uint)VariantType.After) != 0) sb.Append("::after");
+            
+            if ((mFlags & (uint)VariantType.Disabled) != 0) sb.Append(".disabled");
+            if ((mFlags & (uint)VariantType.Placeholder) != 0) sb.Append(".placeholder");
+            if ((mFlags & (uint)VariantType.FocusWithin) != 0) sb.Append(".focus-within");
+            if ((mFlags & (uint)VariantType.FocusVisible) != 0) sb.Append(".focus-visible");
+            if ((mFlags & (uint)VariantType.Checked) != 0) sb.Append(".checked");
+            if ((mFlags & (uint)VariantType.Open) != 0) sb.Append(".open");
+            if ((mFlags & (uint)VariantType.Invalid) != 0) sb.Append(".invalid");
+            if ((mFlags & (uint)VariantType.Required) != 0) sb.Append(".required");
 
-            // 3. Fallback for custom selectors (rare)
-            var sbCustom = new System.Text.StringBuilder();
-            if ((flags & (uint)VariantType.Hover) != 0) sbCustom.Append(":hover");
-            if ((flags & (uint)VariantType.Focus) != 0) sbCustom.Append(":focus");
-            if ((flags & (uint)VariantType.Active) != 0) sbCustom.Append(":active");
-            if ((flags & (uint)VariantType.First) != 0) sbCustom.Append(":first-child");
-            if ((flags & (uint)VariantType.Last) != 0) sbCustom.Append(":last-child");
-            if (customLen > 0) sbCustom.Append(custom.Slice(0, customLen));
-            return sbCustom.ToString();
+            if (customLen > 0) sb.Append(custom.Slice(0, customLen));
+            return sb.ToString();
         }
 
         private static string ResolveParentString(uint flags, ReadOnlySpan<char> custom, int customLen)
         {
-            uint pFlags = flags & 0xFFF80000;
-            if (customLen == 0 && System.Numerics.BitOperations.PopCount(pFlags) == 1)
-            {
-                int index = Log2(pFlags);
-                if (index < _parentPool.Length && _parentPool[index] != null)
-                    return _parentPool[index];
-            }
+            uint pFlags = flags & ParentMask;
+            if (pFlags == 0 && customLen == 0) return string.Empty;
 
-            if (customLen == 0 && pFlags != 0)
-            {
-                lock (_compoundLock)
-                {
-                    if (_compoundParentCache.TryGetValue(pFlags, out var cached)) return cached;
+            var sb = new StringBuilder();
+            if ((pFlags & (uint)VariantType.Dark) != 0) sb.Append(".dark ");
+            if ((pFlags & (uint)VariantType.Light) != 0) sb.Append(".light ");
+            if ((pFlags & (uint)VariantType.GroupHover) != 0) sb.Append(".group:hover ");
+            if ((pFlags & (uint)VariantType.GroupFocus) != 0) sb.Append(".group:focus ");
+            if ((pFlags & (uint)VariantType.GroupActive) != 0) sb.Append(".group:active ");
+            if ((pFlags & (uint)VariantType.PeerHover) != 0) sb.Append(".peer:hover ~ ");
+            if ((pFlags & (uint)VariantType.PeerFocus) != 0) sb.Append(".peer:focus ~ ");
+            if ((pFlags & (uint)VariantType.PeerActive) != 0) sb.Append(".peer:active ~ ");
 
-                    var sb = new System.Text.StringBuilder();
-                    if ((pFlags & (uint)VariantType.Dark) != 0) sb.Append(".dark ");
-                    if ((pFlags & (uint)VariantType.Light) != 0) sb.Append(".light ");
-                    if ((pFlags & (uint)VariantType.GroupHover) != 0) sb.Append(".group:hover ");
-                    if ((pFlags & (uint)VariantType.GroupFocus) != 0) sb.Append(".group:focus ");
-                    if ((pFlags & (uint)VariantType.GroupActive) != 0) sb.Append(".group:active ");
-                    
-                    var result = sb.ToString();
-                    _compoundParentCache[pFlags] = result;
-                    return result;
-                }
-            }
-
-            var sbCustom = new System.Text.StringBuilder();
-            if ((flags & (uint)VariantType.Dark) != 0) sbCustom.Append(".dark ");
-            if ((flags & (uint)VariantType.Light) != 0) sbCustom.Append(".light ");
-            if ((flags & (uint)VariantType.GroupHover) != 0) sbCustom.Append(".group:hover ");
-            if (customLen > 0) { sbCustom.Append(custom.Slice(0, customLen)); sbCustom.Append(" "); }
-            return sbCustom.ToString();
+            if (customLen > 0) { sb.Append(custom.Slice(0, customLen)); sb.Append(" "); }
+            return sb.ToString();
         }
 
         private static VariantType GetVariantFlag(ReadOnlySpan<char> v)
         {
-            if (v.Length < 4) return VariantType.None;
+            if (v.IsEmpty) return VariantType.None;
 
             return v[0] switch
             {
-                'h' when v.SequenceEqual("hover") => VariantType.Hover,
-                'f' when v.SequenceEqual("focus") => VariantType.Focus,
-                'f' when v.SequenceEqual("focus-within") => VariantType.FocusWithin,
-                'f' when v.SequenceEqual("focus-visible") => VariantType.FocusVisible,
-                'a' when v.SequenceEqual("active") => VariantType.Active,
-                'd' when v.SequenceEqual("dark") => VariantType.Dark,
-                'd' when v.SequenceEqual("disabled") => VariantType.Disabled,
-                'l' when v.SequenceEqual("light") => VariantType.Light,
-                'l' when v.SequenceEqual("last") => VariantType.Last,
-                'g' when v.SequenceEqual("group-hover") => VariantType.GroupHover,
-                'g' when v.SequenceEqual("group-focus") => VariantType.GroupFocus,
-                'g' when v.SequenceEqual("group-active") => VariantType.GroupActive,
-                'p' when v.SequenceEqual("peer-hover") => VariantType.PeerHover,
-                'p' when v.SequenceEqual("peer-focus") => VariantType.PeerFocus,
-                'p' when v.SequenceEqual("peer-active") => VariantType.PeerActive,
-                'f' when v.SequenceEqual("first") => VariantType.First,
-                'o' when v.SequenceEqual("only") => VariantType.OnlyChild,
-                'e' when v.SequenceEqual("even") => VariantType.Even,
-                'o' when v.SequenceEqual("odd") => VariantType.Odd,
-                'b' when v.SequenceEqual("before") => VariantType.Before,
-                'a' when v.SequenceEqual("after") => VariantType.After,
-                'c' when v.SequenceEqual("checked") => VariantType.Checked,
-                'r' when v.SequenceEqual("required") => VariantType.Required,
-                'i' when v.SequenceEqual("invalid") => VariantType.Invalid,
+                'h' when v.SequenceEqual("hover".AsSpan()) => VariantType.Hover,
+                'f' when v.SequenceEqual("focus".AsSpan()) => VariantType.Focus,
+                'f' when v.SequenceEqual("focus-within".AsSpan()) => VariantType.FocusWithin,
+                'f' when v.SequenceEqual("focus-visible".AsSpan()) => VariantType.FocusVisible,
+                'f' when v.SequenceEqual("first".AsSpan()) => VariantType.First,
+                'a' when v.SequenceEqual("active".AsSpan()) => VariantType.Active,
+                'a' when v.SequenceEqual("after".AsSpan()) => VariantType.After,
+                'd' when v.SequenceEqual("dark".AsSpan()) => VariantType.Dark,
+                'd' when v.SequenceEqual("disabled".AsSpan()) => VariantType.Disabled,
+                'l' when v.SequenceEqual("light".AsSpan()) => VariantType.Light,
+                'l' when v.SequenceEqual("last".AsSpan()) => VariantType.Last,
+                'g' when v.SequenceEqual("group-hover".AsSpan()) => VariantType.GroupHover,
+                'g' when v.SequenceEqual("group-focus".AsSpan()) => VariantType.GroupFocus,
+                'g' when v.SequenceEqual("group-active".AsSpan()) => VariantType.GroupActive,
+                'p' when v.SequenceEqual("peer-hover".AsSpan()) => VariantType.PeerHover,
+                'p' when v.SequenceEqual("peer-focus".AsSpan()) => VariantType.PeerFocus,
+                'p' when v.SequenceEqual("peer-active".AsSpan()) => VariantType.PeerActive,
+                'p' when v.SequenceEqual("placeholder".AsSpan()) => VariantType.Placeholder,
+                'o' when v.SequenceEqual("only".AsSpan()) => VariantType.OnlyChild,
+                'o' when v.SequenceEqual("odd".AsSpan()) => VariantType.Odd,
+                'o' when v.SequenceEqual("open".AsSpan()) => VariantType.Open,
+                'e' when v.SequenceEqual("even".AsSpan()) => VariantType.Even,
+                'e' when v.SequenceEqual("empty".AsSpan()) => VariantType.Empty,
+                'b' when v.SequenceEqual("before".AsSpan()) => VariantType.Before,
+                'c' when v.SequenceEqual("checked".AsSpan()) => VariantType.Checked,
+                'r' when v.SequenceEqual("required".AsSpan()) => VariantType.Required,
+                'i' when v.SequenceEqual("invalid".AsSpan()) => VariantType.Invalid,
                 _ => VariantType.None
             };
         }
 
         private static void ParseComplexVariant(ReadOnlySpan<char> variant, Span<char> selBuf, ref int selLen, Span<char> prntBuf, ref int prntLen)
         {
-            // Handle [custom-selector]
-            if (variant.StartsWith("[") && variant.EndsWith("]"))
+            if (variant.Length < 4) return;
+
+            // [custom-selector]
+            if (variant[0] == '[' && variant[variant.Length-1] == ']')
             {
-                var content = variant.Slice(1, variant.Length - 2);
-                AppendTo(selBuf, ref selLen, content);
+                AppendTo(selBuf, ref selLen, variant.Slice(1, variant.Length - 2));
                 return;
             }
 
-            // Handle data-[state=active] or aria-[checked=true]
-            if (variant.StartsWith("data-") || variant.StartsWith("aria-"))
+            // data-[state=active], aria-[checked=true], etc.
+            if (variant.StartsWith("data-".AsSpan()) || variant.StartsWith("aria-".AsSpan()) || variant.StartsWith("group-".AsSpan()) || variant.StartsWith("peer-".AsSpan()) || variant.StartsWith("in-".AsSpan()))
             {
-                int openBracket = variant.IndexOf('[');
-                if (openBracket != -1 && variant.EndsWith("]"))
+                bool isGroup = variant.StartsWith("group-".AsSpan());
+                bool isPeer = variant.StartsWith("peer-".AsSpan());
+                bool isIn = variant.StartsWith("in-".AsSpan());
+                
+                ReadOnlySpan<char> core = variant;
+                if (isGroup) core = variant.Slice(6);
+                else if (isPeer) core = variant.Slice(5);
+                else if (isIn) core = variant.Slice(3);
+
+                int open = core.IndexOf('[');
+                Span<char> target = (isGroup || isPeer || isIn) ? prntBuf : selBuf;
+                ref int targetLen = ref (isGroup || isPeer || isIn) ? ref prntLen : ref selLen;
+
+                if (isGroup) AppendTo(target, ref targetLen, ".group");
+                else if (isPeer) AppendTo(target, ref targetLen, ".peer");
+
+                if (open != -1 && core[core.Length-1] == ']')
                 {
-                    var attr = variant.Slice(0, openBracket);
-                    var val = variant.Slice(openBracket + 1, variant.Length - openBracket - 2);
-                    
-                    AppendTo(selBuf, ref selLen, "[");
-                    AppendTo(selBuf, ref selLen, attr);
-                    AppendTo(selBuf, ref selLen, "='");
-                    AppendTo(selBuf, ref selLen, val);
-                    AppendTo(selBuf, ref selLen, "']");
-                    return;
+                    var attr = core.Slice(0, open);
+                    var valPart = core.Slice(open + 1, core.Length - open - 2);
+                    int eq = valPart.IndexOf('=');
+
+                    AppendTo(target, ref targetLen, "[");
+                    AppendTo(target, ref targetLen, attr);
+                    if (eq != -1)
+                    {
+                        AppendTo(target, ref targetLen, "=\"");
+                        AppendTo(target, ref targetLen, valPart.Slice(eq + 1));
+                        AppendTo(target, ref targetLen, "\"]");
+                    }
+                    else
+                    {
+                        AppendTo(target, ref targetLen, "]");
+                    }
                 }
-            }
+                else
+                {
+                    // Simple data-active -> [data-active]
+                    AppendTo(target, ref targetLen, "[");
+                    AppendTo(target, ref targetLen, core);
+                    AppendTo(target, ref targetLen, "]");
+                }
 
-            // Handle group-[] or peer-[]
-            if (variant.StartsWith("group-["))
-            {
-                var content = variant.Slice(7, variant.Length - 8);
-                AppendTo(prntBuf, ref prntLen, ".group");
-                AppendTo(prntBuf, ref prntLen, content);
-                return;
-            }
-
-            if (variant.StartsWith("peer-["))
-            {
-                var content = variant.Slice(6, variant.Length - 7);
-                // Peer usually needs a sibling selector logic which is complex in sbox
-                // but we follow standard web pattern and let the engine handle the '~' if needed
-                AppendTo(prntBuf, ref prntLen, ".peer");
-                AppendTo(prntBuf, ref prntLen, content);
-                AppendTo(prntBuf, ref prntLen, " ~ ");
-                return;
+                if (isGroup || isPeer || isIn) AppendTo(target, ref targetLen, isPeer ? " ~ " : " ");
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void AppendTo(Span<char> buffer, ref int length, string text)
         {
             if (length + text.Length > buffer.Length) return;
@@ -336,6 +339,7 @@ namespace Tailbox.Compiler
             length += text.Length;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void AppendTo(Span<char> buffer, ref int length, ReadOnlySpan<char> text)
         {
             if (length + text.Length > buffer.Length) return;
